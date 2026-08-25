@@ -61,6 +61,10 @@
 #include "ggml-hexagon.h"
 #endif
 
+#ifdef GGML_USE_MEDIATEK
+#include "ggml-mediatek.h"
+#endif
+
 #ifdef GGML_USE_BLAS
 #include "ggml-blas.h"
 #endif
@@ -205,6 +209,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_HEXAGON
         register_backend(ggml_backend_hexagon_reg());
+#endif
+#ifdef GGML_USE_MEDIATEK
+        register_backend(ggml_backend_mediatek_reg());
 #endif
 #ifdef GGML_USE_CANN
         register_backend(ggml_backend_cann_reg());

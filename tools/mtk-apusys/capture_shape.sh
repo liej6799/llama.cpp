@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 4 ] && [ "$#" -ne 5 ]; then
-    printf 'Usage: %s LABEL M K N [VARIANT]\n' "$0" >&2
+if [ "$#" -ne 4 ] && [ "$#" -ne 5 ] && [ "$#" -ne 7 ]; then
+    printf 'Usage: %s LABEL M K N [VARIANT | A.u8 B.u8 C.u8]\n' "$0" >&2
     exit 64
 fi
 
@@ -23,9 +23,14 @@ paths=/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64
 for directory in /apex/*/lib64; do
     paths="$paths:$directory"
 done
-MATMUL_VARIANT="$variant" LD_LIBRARY_PATH="$paths" timeout 30s \
-    /system/bin/linker64 /tmp/neuron_matmul \
-    mtk-mdla_shim "$m" "$k" "$n"
+if [ "$#" -eq 7 ]; then
+    LD_LIBRARY_PATH="$paths" timeout 30s /system/bin/linker64 /tmp/neuron_matmul \
+        mtk-mdla_shim "$m" "$k" "$n" "$5" "$6" "$7"
+else
+    MATMUL_VARIANT="$variant" LD_LIBRARY_PATH="$paths" timeout 30s \
+        /system/bin/linker64 /tmp/neuron_matmul \
+        mtk-mdla_shim "$m" "$k" "$n"
+fi
 wait "$tracer_pid"
 
 mkdir -p "$destination"

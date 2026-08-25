@@ -17,14 +17,29 @@ Example:
   --a A.u8 --b B.u8 --c C.u8
 ```
 
-The backend transposes and tiles `B` into MDLA's packed format. It reuses an
-`M=1` command template for every row, so `M` is runtime-configurable. `K` must
-currently be a multiple of 16, and the selected `K/N` pair must have a matching
-template under `/tmp/apusys-templates/k${K}n${N}`. Templates for `16/16` and
-`4096/11008` are included in `templates/` and should be deployed to that path.
+The backend generates the 320-byte MDLA command stream and APUSYS metadata at
+runtime. It transposes and tiles `B`, pads `K/N` to multiples of 16 using the
+zero point, executes one row at a time, and crops the output back to `[M,N]`.
+No per-shape command templates are needed.
 
-Use `--template DIR` to select a template elsewhere. The directory must contain
-`shape.txt`, `mdla-command.bin`, `command.bin`, and `subcommands.bin`.
+The generated command is capture-tested for padded `K <= 4096` and
+`N <= 11008`. The complete `M=512,K=4096,N=11008` operation completed in
+4.457 seconds on the test device.
+
+## Command generation
+
+The dimension fields, tile strides, and mode transitions were derived from 48
+independent vendor command captures. Important boundaries are:
+
+- The output ramp saturates at `N=1024`.
+- Large-output mode starts at `N=2064`.
+- The special reduction encoding applies for `K=976..1984`.
+- Packed weights use 4x4 tiles with 64-channel padding and a four-way channel
+  tile permutation.
+
+Generated streams matched every aligned capture byte-for-byte. Unseen aligned,
+unaligned, mode-boundary, and target-sized outputs were also checked against the
+vendor NNAPI implementation.
 
 ## Build
 
@@ -50,8 +65,8 @@ also rejected and therefore needs two `K=2048` passes and an accumulation. A
 vendor FP16 run at `M=512,K=2048,N=11008`
 completed in 6.448 seconds. Its captured APUSYS stream uses one MDLA subcommand,
 a 288-byte command, and no EDMA stage. The direct backend does not yet implement
-the distinct FP16 weight packing or two-pass accumulation. The captured
-half-depth stream is retained in `templates/fp16-k2048n11008` for that work.
+the distinct FP16 weight packing or two-pass accumulation; the capture harness
+can reproduce that stream for future work.
 
 NNAPI does not define 16-bit quantized tensors for `FULLY_CONNECTED`. A signed
 `TENSOR_QUANT16_SYMM` model is rejected by `ANeuralNetworksModel_addOperation`

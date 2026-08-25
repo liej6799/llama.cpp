@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
 #include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -134,7 +133,6 @@ struct options {
     const char *a_path;
     const char *b_path;
     const char *c_path;
-    const char *template_dir;
 };
 
 static void fail(const char *operation) {
@@ -143,9 +141,8 @@ static void fail(const char *operation) {
 }
 
 static void usage(const char *program) {
-    fprintf(stderr,
-            "Usage: %s --m M --k K --n N --a A.u8 --b B.u8 --c C.u8 "
-            "[--template DIR]\n", program);
+    fprintf(stderr, "Usage: %s --m M --k K --n N --a A.u8 --b B.u8 --c C.u8\n",
+            program);
     exit(2);
 }
 
@@ -171,7 +168,6 @@ static struct options parse_options(int argc, char **argv) {
         else if (strcmp(argv[i - 1], "--a") == 0) options.a_path = value;
         else if (strcmp(argv[i - 1], "--b") == 0) options.b_path = value;
         else if (strcmp(argv[i - 1], "--c") == 0) options.c_path = value;
-        else if (strcmp(argv[i - 1], "--template") == 0) options.template_dir = value;
         else usage(argv[0]);
     }
     if (options.m == 0 || options.k == 0 || options.n == 0 || options.a_path == NULL ||
@@ -253,53 +249,115 @@ static void write_exact(const char *path, const void *data, size_t size) {
     if (close(fd) < 0) fail("close output");
 }
 
-static void load_template(const char *directory, const char *name, void *data, size_t size) {
-    char path[512];
-    int length = snprintf(path, sizeof(path), "%s/%s", directory, name);
-    if (length < 0 || (size_t)length >= sizeof(path)) {
-        fprintf(stderr, "template path is too long\n");
-        exit(2);
-    }
-    read_exact(path, data, size);
-}
-
-static void validate_template_shape(const char *directory, uint32_t k, uint32_t n) {
-    char path[512];
-    int length = snprintf(path, sizeof(path), "%s/shape.txt", directory);
-    if (length < 0 || (size_t)length >= sizeof(path)) {
-        fprintf(stderr, "template path is too long\n");
-        exit(2);
-    }
-    FILE *file = fopen(path, "r");
-    if (file == NULL) fail(path);
-    uint32_t template_k = 0;
-    uint32_t template_n = 0;
-    int fields = fscanf(file, "%" SCNu32 " %" SCNu32, &template_k, &template_n);
-    fclose(file);
-    if (fields != 2 || template_k != k || template_n != n) {
-        fprintf(stderr,
-                "template shape mismatch: requested K=%u N=%u, template has K=%u N=%u\n",
-                k, n, template_k, template_n);
-        exit(2);
-    }
-}
-
 static void put_u32(uint8_t *data, size_t offset, uint32_t value) {
     memcpy(data + offset, &value, sizeof(value));
 }
 
-static void pack_weights(struct apu_buffer *packed, const uint8_t *b, uint32_t k,
-                         uint32_t n, uint32_t header_size, uint32_t block_stride) {
+static void build_mdla_command(uint8_t *command, uint32_t k, uint32_t n,
+                               uint32_t header_size, uint64_t weights_dva,
+                               uint64_t input_dva, uint64_t output_dva) {
+    memset(command, 0, 320);
+
+    // Fixed packet skeleton for asymmetric uint8 fully connected lowering.
+    put_u32(command, 0x000, 0xa500000a);
+    put_u32(command, 0x004, 0x00010001);
+    put_u32(command, 0x008, 0x00010001);
+    put_u32(command, 0x014, 0x00010001);
+    put_u32(command, 0x020, 0x00010001);
+    put_u32(command, 0x024, 0x00010000);
+    put_u32(command, 0x028, 0x0000012f);
+    put_u32(command, 0x02c, 0xa5001087);
+    put_u32(command, 0x04c, 0xa5002118);
+    put_u32(command, 0x050, 0x08000151);
+    put_u32(command, 0x054, 0x00800222);
+    put_u32(command, 0x058, 0x00000080);
+    put_u32(command, 0x090, 0x00000002);
+    put_u32(command, 0x0b0, 0xa5003213);
+    put_u32(command, 0x0b4, 0x01184011);
+    put_u32(command, 0x0b8, 0x00000068);
+    put_u32(command, 0x0bc, 0x00000021);
+    put_u32(command, 0x0c0, 0x00000002);
+    put_u32(command, 0x0e8, 0x00400300);
+    put_u32(command, 0x0f0, 0x0000002a);
+    put_u32(command, 0x0f4, 0x200007e8);
+    put_u32(command, 0x0f8, 0x000004f0);
+    put_u32(command, 0x0fc, 0x40000000);
+    put_u32(command, 0x100, 0xa500448d);
+    put_u32(command, 0x104, 0x000020c1);
+    put_u32(command, 0x108, 0x000000f0);
+    put_u32(command, 0x10c, UINT32_MAX);
+    put_u32(command, 0x110, UINT32_MAX);
+    put_u32(command, 0x124, 0x0000000f);
+    put_u32(command, 0x128, UINT32_MAX);
+    put_u32(command, 0x130, UINT32_MAX);
+    put_u32(command, 0x134, UINT32_MAX);
+
+    uint32_t n_ramp = n > 512 ? n - 512 : 0;
+    if (n_ramp > 512) n_ramp = 512;
+    bool large_n = n > 2048;
+    uint32_t tile_size = align_up(checked_size((uint64_t)k * 16, "K tile"), 4096);
+    uint32_t tile_a = 0x230e3005 + (k << 14);
+    uint32_t tile_b = 0x0030e300 + (k << 10);
+    if (k >= 976 && k <= 1984) {
+        tile_size += 0x00300300;
+        tile_a += 0x03003000;
+        tile_b += 0x00300300;
+    }
+
+    put_u32(command, 0x00c, 0x04800000 | n);
+    put_u32(command, 0x018, 0x02000000 | n_ramp);
+    put_u32(command, 0x030, large_n ? 0x00804221 : 0x00804231);
+    put_u32(command, 0x038, n << 16);
+    put_u32(command, 0x03c, large_n ? 0x00010002 : 0x00000002);
+    put_u32(command, 0x048, (uint32_t)(weights_dva >> 4));
+    put_u32(command, 0x064, k);
+    put_u32(command, 0x068, 0x08000000 | tile_size);
+    put_u32(command, 0x06c, k);
+    put_u32(command, 0x070, tile_a);
+    put_u32(command, 0x074, (uint32_t)((weights_dva + header_size) >> 4));
+    put_u32(command, 0x078, (k / 4) * (header_size / 256));
+    put_u32(command, 0x07c, k / 4);
+    put_u32(command, 0x080, 0x02000000 | k);
+    put_u32(command, 0x084, 0x00010000 | n);
+    put_u32(command, 0x098, (uint32_t)(input_dva >> 4));
+    put_u32(command, 0x09c, k);
+    put_u32(command, 0x0a0, k);
+    put_u32(command, 0x0a4, k);
+    put_u32(command, 0x0cc, n << 8);
+    put_u32(command, 0x0d0, tile_size);
+    put_u32(command, 0x0d4, tile_b);
+    put_u32(command, 0x0d8, k);
+    put_u32(command, 0x0dc, k);
+    put_u32(command, 0x0e4, large_n ? 0x00001000 : 0x00200000);
+    put_u32(command, 0x114, (uint32_t)(output_dva >> 4));
+    put_u32(command, 0x118, n / 16);
+    put_u32(command, 0x11c, n);
+    put_u32(command, 0x120, n);
+    put_u32(command, 0x12c, n);
+}
+
+static void pack_weights(struct apu_buffer *packed, const uint8_t *b, uint32_t source_k,
+                         uint32_t source_n, uint32_t device_k, uint32_t header_size) {
     sync_buffer(packed->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
     memset(packed->data, 0, packed->size);
     uint8_t *weights = packed->data + header_size;
-    memset(weights, 128, (size_t)(k / 4) * block_stride);
-    for (uint32_t column = 0; column < n; ++column) {
+    memset(weights, 128, (size_t)(device_k / 4) * header_size);
+    uint32_t k_groups = device_k / 4;
+    uint32_t channel_tiles = header_size / 64;
+    uint32_t channel_super_stride = header_size / 256;
+    for (uint32_t column = 0; column < source_n; ++column) {
         int64_t sum = 0;
-        for (uint32_t inner = 0; inner < k; ++inner) {
-            uint8_t value = b[(size_t)inner * n + column];
-            weights[(size_t)(inner / 4) * block_stride + (size_t)column * 4 + inner % 4] =
-                value;
+        for (uint32_t inner = 0; inner < source_k; ++inner) {
+            uint8_t value = b[(size_t)inner * source_n + column];
+            uint32_t column_group = column / 4;
+            uint32_t channel_tile = column_group / 4;
+            // MDLA groups four channels, then permutes 16-channel tiles in four ways.
+            uint32_t permuted_tile = (channel_tile % 4) * channel_super_stride +
+                                     channel_tile / 4;
+            size_t reordered_group = (size_t)(column_group % 4) * channel_tiles +
+                                     permuted_tile;
+            size_t tile = reordered_group * k_groups + inner / 4;
+            weights[tile * 16 + (column % 4) * 4 + inner % 4] = value;
             sum += (int32_t)value - 128;
         }
         int64_t correction64 = -128 * sum;
@@ -321,10 +379,15 @@ int main(int argc, char **argv) {
     _Static_assert(sizeof(union mdw_cmd_args) == 96, "command ABI mismatch");
 
     struct options options = parse_options(argc, argv);
-    if (options.k % 16 != 0) {
-        fprintf(stderr, "K=%u is not supported by the MDLA-only path; K must be a multiple of 16\n",
-                options.k);
+    if (options.k > 4096 || options.n > 11008) {
+        fprintf(stderr, "supported dimensions are K<=4096 and N<=11008\n");
         return 2;
+    }
+    uint32_t device_k = align_up(options.k, 16);
+    uint32_t device_n = align_up(options.n, 16);
+    if (device_k != options.k || device_n != options.n) {
+        fprintf(stderr, "padding K=%u->%u N=%u->%u with zero point 128\n",
+                options.k, device_k, options.n, device_n);
     }
 
     uint64_t a_size64 = (uint64_t)options.m * options.k;
@@ -340,39 +403,29 @@ int main(int argc, char **argv) {
     read_exact(options.a_path, a, a_size);
     read_exact(options.b_path, b, b_size);
 
-    char default_template[256];
-    if (options.template_dir == NULL) {
-        int length = snprintf(default_template, sizeof(default_template),
-                              "/tmp/apusys-templates/k%" PRIu32 "n%" PRIu32,
-                              options.k, options.n);
-        if (length < 0 || (size_t)length >= sizeof(default_template)) return 2;
-        options.template_dir = default_template;
-    }
+    union mdw_cmd_args command_defaults = {0};
+    command_defaults.in.exec.priority = 10;
+    command_defaults.in.exec.power_plcy = 2;
+    command_defaults.in.exec.power_dtime = 2000;
+    command_defaults.in.exec.num_subcmds = 1;
+    struct mdw_subcmd_info subcommand = {
+        .type = 2,
+        .vlm_usage = 0x00200000,
+        .vlm_ctx_id = 2,
+        .boost = 100,
+        .turbo_boost = 1,
+        .min_boost = 100,
+        .max_boost = 100,
+        .num_cmdbufs = 3,
+    };
 
-    uint8_t mdla_template[320];
-    union mdw_cmd_args command_template;
-    struct mdw_subcmd_info subcommand;
-    validate_template_shape(options.template_dir, options.k, options.n);
-    load_template(options.template_dir, "mdla-command.bin", mdla_template,
-                  sizeof(mdla_template));
-    load_template(options.template_dir, "command.bin", &command_template,
-                  sizeof(command_template));
-    load_template(options.template_dir, "subcommands.bin", &subcommand,
-                  sizeof(subcommand));
-    if (command_template.in.exec.num_subcmds != 1 || subcommand.type != 2 ||
-        subcommand.num_cmdbufs != 3) {
-        fprintf(stderr, "template is not a one-subcommand MDLA stream\n");
-        return 2;
-    }
-
-    uint32_t header_size = align_up(checked_size((uint64_t)options.n * 4, "bias header"),
+    uint32_t header_size = align_up(checked_size((uint64_t)device_n * 4, "bias header"),
                                     256);
-    uint32_t block_stride = header_size;
     uint32_t packed_size = align_up(checked_size((uint64_t)header_size +
-                                                 (uint64_t)(options.k / 4) * block_stride,
+                                                 (uint64_t)(device_k / 4) * header_size,
                                                  "packed weights"), 4096);
-    uint32_t input_size = align_up(options.k, 4096);
-    uint32_t output_size = align_up(options.n, 4096);
+    uint32_t input_size = align_up(device_k, 4096);
+    uint32_t output_size = align_up(device_n, 4096);
 
     int apusys = open("/dev/apusys", O_RDWR | O_CLOEXEC);
     if (apusys < 0) fail("open /dev/apusys");
@@ -384,7 +437,7 @@ int main(int argc, char **argv) {
     struct apu_buffer mdla_command = allocate_buffer(apusys, 320, 256, false);
     struct apu_buffer exec_info = allocate_buffer(apusys, 64, 256, false);
 
-    pack_weights(&weights, b, options.k, options.n, header_size, block_stride);
+    pack_weights(&weights, b, options.k, options.n, device_k, header_size);
     sync_buffer(mdla_info.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
     memset(mdla_info.data, 0, mdla_info.size);
     sync_buffer(mdla_info.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
@@ -396,12 +449,8 @@ int main(int argc, char **argv) {
     sync_buffer(exec_info.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
     sync_buffer(mdla_command.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-    memcpy(mdla_command.data, mdla_template, sizeof(mdla_template));
-    put_u32(mdla_command.data, 0x48, (uint32_t)(weights.dva >> 4));
-    put_u32(mdla_command.data, 0x74,
-            (uint32_t)((weights.dva + header_size) >> 4));
-    put_u32(mdla_command.data, 0x98, (uint32_t)(input.dva >> 4));
-    put_u32(mdla_command.data, 0x114, (uint32_t)(output.dva >> 4));
+    build_mdla_command(mdla_command.data, device_k, device_n, header_size, weights.dva,
+                       input.dva, output.dva);
     sync_buffer(mdla_command.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
     struct mdw_subcmd_cmdbuf buffers[] = {
@@ -414,10 +463,11 @@ int main(int argc, char **argv) {
 
     for (uint32_t row = 0; row < options.m; ++row) {
         sync_buffer(input.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+        memset(input.data, 128, device_k);
         memcpy(input.data, a + (size_t)row * options.k, options.k);
         sync_buffer(input.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
-        union mdw_cmd_args command = command_template;
+        union mdw_cmd_args command = command_defaults;
         command.in.exec.uid = (uint64_t)(uintptr_t)&command;
         command.in.exec.subcmd_infos = (uint64_t)(uintptr_t)&subcommand;
         command.in.exec.adj_matrix = (uint64_t)(uintptr_t)&adjacency;

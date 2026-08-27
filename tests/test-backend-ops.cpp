@@ -7396,6 +7396,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         exponent <<= 1;
     }
 #endif
+    for (int64_t ne0 : {1, 2, 8, 9, 16, 17}) {
+        test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {ne0, 3, 1, 1}));
+    }
     for (bool mask : {false, true}) {
         for (bool sinks : {false, true}) {
             for (float max_bias : {0.0f, 8.0f}) {

@@ -1,4 +1,5 @@
 #include <android/NeuralNetworks.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,8 +49,20 @@ static uint32_t parse_dimension(const char *text) {
     return (uint32_t)value;
 }
 
-static uint8_t quantize(int64_t value) {
-    value += 128;
+static float env_scale(const char *name) {
+    const char *text = getenv(name);
+    if (text == NULL) return 1.0f;
+    char *end = NULL;
+    float value = strtof(text, &end);
+    if (*text == '\0' || *end != '\0' || !isfinite(value) || value <= 0.0f) {
+        fprintf(stderr, "Invalid %s: %s\n", name, text);
+        exit(64);
+    }
+    return value;
+}
+
+static uint8_t quantize(int64_t value, float multiplier) {
+    value = llround((double)value * multiplier) + 128;
     if (value < 0) return 0;
     if (value > 255) return 255;
     return (uint8_t)value;
@@ -81,6 +94,11 @@ int main(int argc, char **argv) {
     const char *variant_text = getenv("MATMUL_VARIANT");
     if (variant_text != NULL) variant = (unsigned)strtoul(variant_text, NULL, 10);
     bool skip_reference = getenv("MATMUL_SKIP_REFERENCE") != NULL;
+    const float input_scale = env_scale("MATMUL_INPUT_SCALE");
+    const float weight_scale = env_scale("MATMUL_WEIGHT_SCALE");
+    const float output_scale = env_scale("MATMUL_OUTPUT_SCALE");
+    const float bias_scale = input_scale * weight_scale;
+    const float output_multiplier = bias_scale / output_scale;
 
     uint8_t *input = malloc(a_elements);
     uint8_t *b_matrix = malloc(b_elements);
@@ -129,7 +147,7 @@ int main(int argc, char **argv) {
                     sum += ((int32_t)input[(size_t)row * k + inner] - 128) *
                            ((int32_t)b_matrix[(size_t)inner * n + column] - 128);
                 }
-                expected[(size_t)row * n + column] = quantize(sum);
+                expected[(size_t)row * n + column] = quantize(sum, output_multiplier);
             }
         }
     }
@@ -139,15 +157,15 @@ int main(int argc, char **argv) {
     const uint32_t bias_dims[] = {n};
     const uint32_t output_dims[] = {m, n};
     const ANeuralNetworksOperandType input_type = {
-        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, input_dims, 1.0f, 128};
+        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, input_dims, input_scale, 128};
     const ANeuralNetworksOperandType weight_type = {
-        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, weight_dims, 1.0f, 128};
+        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, weight_dims, weight_scale, 128};
     const ANeuralNetworksOperandType bias_type = {
-        ANEURALNETWORKS_TENSOR_INT32, 1, bias_dims, 1.0f, 0};
+        ANEURALNETWORKS_TENSOR_INT32, 1, bias_dims, bias_scale, 0};
     const ANeuralNetworksOperandType scalar_int = {
         ANEURALNETWORKS_INT32, 0, NULL, 0.0f, 0};
     const ANeuralNetworksOperandType output_type = {
-        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, output_dims, 1.0f, 128};
+        ANEURALNETWORKS_TENSOR_QUANT8_ASYMM, 2, output_dims, output_scale, 128};
     const int32_t activation = ANEURALNETWORKS_FUSED_NONE;
 
     uint32_t device_count = 0;
@@ -157,6 +175,8 @@ int main(int argc, char **argv) {
     check(ANeuralNetworks_getDeviceCount(&device_count), "get device count");
     printf("M=%u K=%u N=%u, A=%zu B=%zu C=%zu bytes\n",
            m, k, n, a_elements, b_elements, c_elements);
+    printf("scales: input=%g weight=%g bias=%g output=%g multiplier=%g\n",
+           input_scale, weight_scale, bias_scale, output_scale, output_multiplier);
     for (uint32_t i = 0; i < device_count; ++i) {
         ANeuralNetworksDevice *device = NULL;
         const char *name = NULL;

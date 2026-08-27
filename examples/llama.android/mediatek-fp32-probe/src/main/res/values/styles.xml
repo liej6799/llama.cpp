@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:colorAccent">#00695C</item>
+        <item name="android:navigationBarColor">#102A2A</item>
+        <item name="android:statusBarColor">#102A2A</item>
+    </style>
+</resources>
